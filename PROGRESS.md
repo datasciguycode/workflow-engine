@@ -75,7 +75,6 @@ closed rule, display-name disambiguation). Live-tested on dev via phone.
 
 ## Outstanding
 
-- Decide whether/when to port dev's accumulated features (listed above) to prod.
-- `closed_at` migration (`20261119000000`, committed to dev's repo) still needs to be applied to
-  prod's live DB and to prod's `bootstrap.sql`/`create_test_account.sql` — tracked in this
-  session's memory as a to-do, not yet resumed.
+- Decide whether/when to port dev's remaining accumulated features (Nutrition Tracker, Rideshare
+  Mileage/Expenses, scan-plate) to prod. `closed_at` (2026-11-28) and everything listed as ported
+  in prod's own `PROGRESS.md` are done.
