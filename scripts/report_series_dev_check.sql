@@ -149,10 +149,10 @@ begin
   set local role authenticated;
 
   select id into d_a from public.create_item(v_wf, '{}'::jsonb);   -- Mon: the stage-movement day
-  select id into d_b from public.create_item(v_wf, '{"protein_g": 40, "carbs_g": 40, "fat_g": 20, "weight_lbs": 178}'::jsonb);
+  select id into d_b from public.create_item(v_wf, '{"protein_g": 40, "carbs_g": 40, "fat_g": 20, "calories_kcal": 500, "weight_lbs": 178}'::jsonb);
   select id into d_c from public.create_item(v_wf, '{}'::jsonb);   -- Wed: nothing logged
   select id into d_d from public.create_item(v_wf, '{}'::jsonb);   -- Thu: protein only, as a string
-  select id into d_e from public.create_item(v_wf, '{"protein_g": 50, "carbs_g": 80, "fat_g": 20}'::jsonb);
+  select id into d_e from public.create_item(v_wf, '{"protein_g": 50, "carbs_g": 80, "fat_g": 20, "calories_kcal": 700}'::jsonb);
   select id into d_f from public.create_item(v_wf, '{}'::jsonb);   -- Sun 21:00 Chicago = Mon UTC
 
   reset role;   -- back-dating needs the CLI role; RLS/grant paths are exercised by everything else
@@ -165,11 +165,11 @@ begin
   set local role authenticated;
 
   ---------------------------------------------------------------- 2. snapshot + within-day sum
-  perform public.update_data(d_a, '{"protein_g": 30, "weight_lbs": 180}');
+  perform public.update_data(d_a, '{"protein_g": 30, "calories_kcal": 180}');
   perform public.move_stage(d_a, v_br);
   select data into v_ev from public.item_events
   where item_id = d_a and event_type = 'item.stage_changed' order by seq desc limit 1;
-  if v_ev is distinct from '{"cleared": {"protein_g": 30, "weight_lbs": 180, "carbs_g": null, "fat_g": null, "fiber_g": null, "sugar_g": null}}'::jsonb then
+  if v_ev is distinct from '{"cleared": {"protein_g": 30, "calories_kcal": 180, "carbs_g": null, "fat_g": null, "fiber_g": null, "sugar_g": null}}'::jsonb then
     raise exception 'FAIL snapshot: %', v_ev;
   end if;
   perform public.update_data(d_a, '{"protein_g": 20}');
@@ -202,7 +202,7 @@ begin
   perform public.update_data(d_a, '{"weight_lbs": 181}');
   perform public.update_data(d_d, '{"protein_g": "25"}');
   -- the string reaches a reported number (item_requires still stripped, so protein-only Thu counts);
-  -- calories stays absent: a derived field needs every component (D10 step 1)
+  -- calories_kcal stays absent: Thu never set it (it's a plain directly-entered field, not derived)
   select field_values into v_fv from public.report_series(v_wf, v_wk + 3, v_wk + 3, v_tz);
   if (v_fv ->> 'protein_g')::numeric is distinct from 25
      or (select count(*) from jsonb_object_keys(v_fv)) is distinct from 1 then
@@ -210,6 +210,9 @@ begin
   end if;
 
   ---------------------------------------------------------------- 6. the four weekly numbers (A.4: one day-set for all four)
+  -- calories_kcal is a plain directly-entered base field since 20261123000000 (no longer derived
+  -- from protein/carbs/fat) -- it's on the same 2 complete days (d_b, d_e) only by this test's own
+  -- construction, not because item_requires covers it (item_requires stays protein/carbs/fat only).
   reset role;   -- restore the shipped config (with item_requires); same reason as check 10
   update public.workflows set report_config = v_cfg where id = v_wf;
   set local role authenticated;
@@ -220,20 +223,15 @@ begin
      or (v_fv ->> 'protein_g')::numeric is distinct from 45
      or (v_fv ->> 'carbs_g')::numeric   is distinct from 60
      or (v_fv ->> 'fat_g')::numeric     is distinct from 20
-     or (v_fv ->> 'calories')::numeric  is distinct from 600
-     or (v_fc ->> 'calories')::int  is distinct from 2
+     or (v_fv ->> 'calories_kcal')::numeric  is distinct from 600
+     or (v_fc ->> 'calories_kcal')::int  is distinct from 2
      or (v_fc ->> 'protein_g')::int is distinct from 2
      or (v_fc ->> 'carbs_g')::int   is distinct from 2
      or (v_fc ->> 'fat_g')::int     is distinct from 2 then
-    raise exception 'FAIL week: count % values % counts % (want 4 keys, all over the same 2 days: protein 45, carbs 60, fat 20, calories 600 [protein 43.75/4 = calories-only filter; calories 385/4 = partial days counted])',
+    raise exception 'FAIL week: count % values % counts % (want 4 keys, all over the same 2 days: protein 45, carbs 60, fat 20, calories_kcal 600 [avg(500, 700)])',
       v_n, v_fv, v_fc;
   end if;
-  -- the four numbers agree exactly: calories = 4p + 4c + 9f of the displayed averages
-  if (v_fv ->> 'calories')::numeric is distinct from
-       4 * (v_fv ->> 'protein_g')::numeric + 4 * (v_fv ->> 'carbs_g')::numeric + 9 * (v_fv ->> 'fat_g')::numeric then
-    raise exception 'FAIL consistency: % (calories <> 4p + 4c + 9f)', v_fv;
-  end if;
-  -- a partial day is dropped from ALL four, not just calories: Mon alone (protein only) is empty
+  -- a partial day is dropped from ALL four, not just calories_kcal: Mon alone (protein only) is empty
   select field_values, field_counts into v_fv, v_fc from public.report_series(v_wf, v_wk, v_wk, v_tz);
   if v_fv is distinct from '{}'::jsonb or v_fc is distinct from '{}'::jsonb then
     raise exception 'FAIL gate: Mon (protein only) should contribute to no field: % / %', v_fv, v_fc;
@@ -297,7 +295,7 @@ begin
       v_fv, v_fc;
   end if;
 
-  raise exception 'PASS (all rolled back): jsonb_numeric ok, % bad configs rejected, snapshot ok, within-day 50/55/60, string 25 ok, week four numbers ok (45/60/20, calories 600 = 4p+4c+9f, all over the same 2 complete days), partial day dropped from all four, tz ok, mechanic data null, enforce: %, generic last ok',
+  raise exception 'PASS (all rolled back): jsonb_numeric ok, % bad configs rejected, snapshot ok, within-day 50/55/60, string 25 ok, week four numbers ok (45/60/20, calories_kcal 600 [avg(500, 700)], all over the same 2 complete days), partial day dropped from all four, tz ok, mechanic data null, enforce: %, generic last ok',
     v_rej, v_fp_note;
 end;
 $$;
