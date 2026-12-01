@@ -218,6 +218,38 @@ else
                 }
             </div>
         }
+        @if (_selectedStageId == _selectedItem.StageId
+             && _stages.FirstOrDefault(s => s.Id == _selectedStageId) is { } receiptStage
+             && receiptStage.Checklist.Contains("vendor")
+             && receiptStage.Checklist.Where(f => f.EndsWith("_usd")).ToList() is { Count: > 0 } receiptCategoryKeys)
+        {
+            @* Receipt Tracker's scan-or-chat entry (2026-11-29, plans/receipt-tracker/). Same
+               current-stage-only gating and PhotoScanButton pattern as Scan VIN/Plate/odometer
+               above. Category is which *_usd checklist key holds the amount (D1) -- gated on
+               "vendor" plus at least one *_usd key so Rideshare Expenses (*_usd, no vendor) is
+               unaffected. *@
+            var receiptCategoryNames = receiptCategoryKeys.Select(k => k[..^"_usd".Length]).ToList();
+            var filledCategoryKeys = receiptCategoryKeys.Where(k => ReadNumeric(_selectedItem.Data[k]) is not null).ToList();
+            <div style="margin-bottom:12px;">
+                <PhotoScanButton InputId="receipt-photo-input" Label="Scan receipt" Busy="_scanningReceipt"
+                                  OnFileSelected="@(e => OnReceiptPhotoSelected(e, receiptCategoryNames))" ErrorMessage="@_receiptScanError" />
+                <p style="opacity:0.6; font-size:0.9em; margin-top:8px; margin-bottom:2px;">
+                    Photograph the whole receipt, flat, including the total and date. Anything the scan
+                    misses or gets wrong &mdash; tell the chat (e.g. "category is dining", "date was the 27th").
+                </p>
+                @if (_receiptScanNote is not null)
+                {
+                    <p style="opacity:0.75;">@_receiptScanNote</p>
+                }
+                @if (filledCategoryKeys.Count > 1)
+                {
+                    <p style="opacity:0.75;">
+                        Split across: @string.Join(", ", filledCategoryKeys.Select(k =>
+                            $"{Capitalize(k[..^"_usd".Length])} ${FormatUsd(ReadNumeric(_selectedItem.Data[k])!.Value)}"))
+                    </p>
+                }
+            </div>
+        }
         @if (_stages.FirstOrDefault(s => s.Id == _selectedStageId)?.Checklist.Contains("scheduled_at") == true)
         {
             var upcoming = UpcomingAppointments().ToList();
@@ -1435,6 +1467,129 @@ else
         if (_selectedItem is not null) await LoadNotes(_selectedItem.Id);
     }
 
+    // Receipt Tracker (2026-11-29, plans/receipt-tracker/final-plan.md).
+    private bool _scanningReceipt;
+    private string? _receiptScanError;
+    // Shown even on success -- the model's own note, which of vendor/amount/date/category it
+    // couldn't read, and anything OnReceiptPhotoSelected itself decided not to write (e.g. a
+    // non-USD amount, an unclear category) -- same "note even on success" precedent as
+    // _plateScanNote.
+    private string? _receiptScanNote;
+
+    private static string FormatUsd(double v) => v.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture);
+
+    // Re-scan REPLACES rather than adds (opposite of Scan Plate, D3) -- a receipt's total isn't
+    // accumulated across scans the way a multi-shot meal is; a second scan of the same receipt
+    // (or a correction) means the first reading was wrong, not that a second item was added to
+    // the same receipt. Resizes client-side via ReadPhotoAsJpegBase64Async, same as the other
+    // scan handlers -- the photo itself is never persisted anywhere.
+    private async Task OnReceiptPhotoSelected(InputFileChangeEventArgs e, List<string> categoryNames)
+    {
+        if (_scanningReceipt || _selectedItem is null) return;
+        _scanningReceipt = true;
+        _receiptScanError = null;
+        _receiptScanNote = null;
+        try
+        {
+            var base64 = await ReadPhotoAsJpegBase64Async(e.File);
+            var result = await Api.ScanReceiptAsync(base64, "image/jpeg", categoryNames);
+            if (result is null)
+            {
+                _receiptScanError = "Couldn't read that receipt -- try a flatter, better-lit photo, or tell the chat the details.";
+                return;
+            }
+
+            var patch = new JsonObject();
+            var messages = new List<string>();
+            if (result.Vendor is not null) patch["vendor"] = result.Vendor;
+            if (result.Date is not null) patch["date"] = result.Date;
+
+            string? writtenCategoryKey = null;
+            if (result.Currency is not null && result.Currency != "USD")
+            {
+                messages.Add($"Receipt appears to be in {result.Currency} -- tell the chat the USD amount.");
+            }
+            else if (result.Amount is not null)
+            {
+                var cat = result.Category ?? (categoryNames.Contains("other") ? "other" : null);
+                if (cat is not null)
+                {
+                    writtenCategoryKey = $"{cat}_usd";
+                    patch[writtenCategoryKey] = result.Amount;
+                    foreach (var name in categoryNames.Where(n => n != cat))
+                        patch[$"{name}_usd"] = null;
+                    if (result.Category is null)
+                        messages.Add("Category unclear -- filed under Other; tell the chat if it belongs elsewhere.");
+                }
+                else
+                {
+                    messages.Add("Category unclear -- tell the chat the category.");
+                }
+            }
+
+            if (patch.Count == 0)
+            {
+                _receiptScanError = "Couldn't read anything usable from that receipt -- try again, or tell the chat the details.";
+                return;
+            }
+
+            // Confirm only when amounts are actually being replaced, after the scan so the real
+            // old and new values can be named (architect review: moved from before-scan, when it
+            // could show a confirm that then turned out to be a no-op for a non-USD/no-category
+            // scan that writes no amount at all).
+            if (writtenCategoryKey is not null)
+            {
+                var existing = categoryNames
+                    .Select(n => (Name: n, Amount: ReadNumeric(_selectedItem.Data[$"{n}_usd"])))
+                    .Where(x => x.Amount is not null)
+                    .ToList();
+                if (existing.Count > 0)
+                {
+                    var newLabel = $"{Capitalize(writtenCategoryKey[..^"_usd".Length])} ${FormatUsd(result.Amount!.Value)}";
+                    var confirmMsg = existing.Count == 1
+                        ? $"Replace {Capitalize(existing[0].Name)} ${FormatUsd(existing[0].Amount!.Value)} with {newLabel} from this scan?"
+                        : $"This receipt is split across {string.Join(", ", existing.Select(x => $"{Capitalize(x.Name)} ${FormatUsd(x.Amount!.Value)}"))} -- replace all of it with {newLabel} from this scan?";
+                    if (!await JS.InvokeAsync<bool>("confirm", confirmMsg))
+                    {
+                        _receiptScanNote = "Scan discarded.";
+                        return;
+                    }
+                }
+            }
+
+            await Api.UpdateDataAsync(_selectedItem.Id, patch);
+            await Api.AddNoteAsync(_selectedItem.Id,
+                $"Scanned receipt: {result.Vendor ?? "?"}, {(result.Amount is null ? "$?" : $"${FormatUsd(result.Amount.Value)}")}, " +
+                $"{result.Date ?? "no date"}, {result.Category ?? "no category"}" +
+                (string.IsNullOrEmpty(result.Note) ? "" : $" -- {result.Note}"),
+                _selectedStageId);
+
+            var unread = new List<string>();
+            if (result.Vendor is null) unread.Add("vendor");
+            if (result.Amount is null) unread.Add("amount");
+            if (result.Date is null) unread.Add("date");
+            if (result.Category is null) unread.Add("category");
+            var noteLines = new List<string>();
+            if (!string.IsNullOrEmpty(result.Note)) noteLines.Add(result.Note);
+            if (unread.Count > 0) noteLines.Add($"Couldn't read: {string.Join(", ", unread)}");
+            noteLines.AddRange(messages);
+            _receiptScanNote = noteLines.Count > 0 ? string.Join(" ", noteLines) : null;
+
+            _items = await Api.GetItemsAsync(WorkflowId);
+            _selectedItem = _items.FirstOrDefault(i => i.Id == _selectedItem.Id);
+            if (_selectedItem is not null)
+                await LoadNotes(_selectedItem.Id);
+        }
+        catch (Exception ex)
+        {
+            _receiptScanError = $"Scan failed: {ex.Message}";
+        }
+        finally
+        {
+            _scanningReceipt = false;
+        }
+    }
+
     private void BackToItem() => _selectedStageId = null;
 
     private void BackToList()
@@ -1545,7 +1700,11 @@ else
                 // The browser's local date -- the same notion of "today" the report page uses --
                 // so the agent can resolve relative dates ("yesterday") when logging, e.g. a
                 // Rideshare Expenses entry (2026-11-20).
-                clientLocalDate: DateTime.Now.ToString("yyyy-MM-dd (dddd)", System.Globalization.CultureInfo.InvariantCulture));
+                clientLocalDate: DateTime.Now.ToString("yyyy-MM-dd (dddd)", System.Globalization.CultureInfo.InvariantCulture),
+                // The open item's own data (2026-11-29, plans/receipt-tracker/) -- agent-loop has
+                // no tool to read it, so without this it can't correct a value relative to what's
+                // already there (e.g. "category is dining" after a scan).
+                selectedItemData: _selectedItem?.Data);
             _messagesByJob[messagesKey] = messages;
             _chatLog.Add(("Agent", reply, itemId, stageId));
             await Api.AddChatMessageAsync(WorkflowId, StoredWho("Agent"), reply, itemId, stageId);

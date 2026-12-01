@@ -67,6 +67,13 @@ type RequestBody = {
   // regex before use; an older client or an unexpected shape just omits the date line below,
   // same as today.
   client_local_date?: string;
+  // The currently-open item's own data, verbatim (2026-11-29, plans/receipt-tracker/). This
+  // function has no tool to read an item's data -- without this, the agent can't correct a
+  // value relative to what's already there (e.g. "category is dining" after a scan has set
+  // some other *_usd key) because it simply doesn't know the current amount or which key holds
+  // it. Capped client-side isn't required; this function caps it at render time (see
+  // selectedContext) and omits the sentence entirely rather than truncate mid-JSON.
+  selected_item_data?: Record<string, unknown>;
 };
 
 // Thin wrapper around PostgREST, forwarding the CALLER's own JWT (not the service role key) so
@@ -164,7 +171,7 @@ const TOOLS: Anthropic.Tool[] = [
   {
     name: "update_data",
     description:
-      "Apply a top-level merge patch to an item's data. Omit item_id to target the item currently open in the UI (see the note above the queue) -- only pass item_id explicitly when the user's message clearly names a different item (by queue number, a number/label shown on screen, or a distinguishing detail); this matters even if a different item was discussed earlier in the conversation -- a message with no item reference, while one item is open in the UI, always means that open item. Each key in the patch replaces that key's value wholesale; a top-level null deletes that key. Arrays are replaced wholesale, never appended -- to add to an array field, include the whole new array (read-modify-write).",
+      "Apply a top-level merge patch to an item's data. Omit item_id to target the item currently open in the UI (see the note above the queue) -- only pass item_id explicitly when the user's message clearly names a different item (by queue number, a number/label shown on screen, or a distinguishing detail); this matters even if a different item was discussed earlier in the conversation -- a message with no item reference, while one item is open in the UI, always means that open item. Each key in the patch replaces that key's value wholesale; a top-level null deletes that key. Arrays are replaced wholesale, never appended -- to add to an array field, include the whole new array (read-modify-write). When the user says a value belongs under a different field (e.g. an amount recorded under the wrong category key), set the new key AND null the old key in the same patch, so the value isn't counted twice.",
     input_schema: {
       type: "object",
       properties: {
@@ -248,6 +255,7 @@ function systemPrompt(
   selectedItemDisplayName?: string,
   selectedStageMessageCount?: number,
   clientLocalDate?: string,
+  selectedItemData?: Record<string, unknown>,
 ) {
   // Restated close to every turn (this whole prompt is rebuilt fresh each request) and reinforced
   // by move_stage/update_data/add_note's own tool descriptions, because a full unscoped message
@@ -274,8 +282,17 @@ function systemPrompt(
   const dateLine = clientLocalDate && /^\d{4}-\d{2}-\d{2} \(\w+\)$/.test(clientLocalDate)
     ? `\nToday's date in the user's local time zone is ${clientLocalDate}. Resolve relative dates ("yesterday", "last Friday") against it. Write a date-only field (a key named "date") as YYYY-MM-DD; write a date-time field as ISO 8601 with an offset.\n`
     : "";
+  // The agent has no tool to read an item's data, so without this it can't correct a value
+  // relative to what's already there (e.g. "category is dining" after a scan has already set
+  // some other *_usd key) -- it knows neither the current amount nor which key holds it
+  // (2026-11-29, plans/receipt-tracker/). Omitted entirely past 4000 chars rather than truncated,
+  // since a cut-off JSON object would be actively misleading.
+  const dataJson = selectedItemData && typeof selectedItemData === "object"
+    ? JSON.stringify(selectedItemData)
+    : null;
+  const dataLine = dataJson && dataJson.length <= 4000 ? ` Its current data is: ${dataJson}.` : "";
   const selectedContext = selectedItemId
-    ? `\nTHE USER IS CURRENTLY LOOKING AT ONE SPECIFIC ITEM: ${selectedItemDisplayName ?? selectedItemLabel ?? selectedItemId} (id ${selectedItemId}), ${stageContext}. For move_stage, update_data, and add_note: omit item_id entirely to target this item -- that is the default and correct choice for any message that doesn't clearly name a different item, REGARDLESS of which other items were created or discussed earlier in this same conversation. Only pass an explicit item_id when the user's current message itself names a different item (by a number or label shown on screen, or a distinguishing detail) or asks to act on an item other than this one. Don't ask "which one?" just because other items also exist in the queue below -- the open one always wins unless the message says otherwise. A note added here is automatically tagged with the stage named above, if any -- it's an item-level note (no stage) when the user is on the overview page.${noteNudge}\n`
+    ? `\nTHE USER IS CURRENTLY LOOKING AT ONE SPECIFIC ITEM: ${selectedItemDisplayName ?? selectedItemLabel ?? selectedItemId} (id ${selectedItemId}), ${stageContext}.${dataLine} For move_stage, update_data, and add_note: omit item_id entirely to target this item -- that is the default and correct choice for any message that doesn't clearly name a different item, REGARDLESS of which other items were created or discussed earlier in this same conversation. Only pass an explicit item_id when the user's current message itself names a different item (by a number or label shown on screen, or a distinguishing detail) or asks to act on an item other than this one. Don't ask "which one?" just because other items also exist in the queue below -- the open one always wins unless the message says otherwise. A note added here is automatically tagged with the stage named above, if any -- it's an item-level note (no stage) when the user is on the overview page.${noteNudge}\n`
     : "";
   return `You are a workflow assistant for a generic items-moving-through-stages app (the active workflow could be a mechanic shop's job queue, a daily nutrition log, or anything else shaped the same way) -- never assume it's about jobs, customers, or repairs unless the stages/checklist below actually show that. You act on the user's spoken-or-typed instructions using the tools available to you.
 
@@ -399,6 +416,7 @@ Deno.serve(async (req) => {
           body.selected_item_display_name,
           body.selected_stage_message_count,
           body.client_local_date,
+          body.selected_item_data,
         ),
         tools: TOOLS,
         thinking: { type: "adaptive", block_binding: { prefix_mismatch_behavior: "drop_block" } },

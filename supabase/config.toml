@@ -405,6 +405,10 @@ verify_jwt = true
 [functions.scan-odometer]
 verify_jwt = true
 
+# scan-receipt: same reasoning as scan-plate above.
+[functions.scan-receipt]
+verify_jwt = true
+
 [analytics]
 enabled = true
 port = 54327

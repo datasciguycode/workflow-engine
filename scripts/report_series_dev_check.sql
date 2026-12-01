@@ -116,21 +116,27 @@ begin
     -- empty item_date_key
     '{"period": "week", "item_date_key": "", "fields": [{"key": "x", "item_agg": "sum", "period_agg": "avg"}]}',
     -- non-string item_date_key
-    '{"period": "week", "item_date_key": 5, "fields": [{"key": "x", "item_agg": "sum", "period_agg": "avg"}]}'
+    '{"period": "week", "item_date_key": 5, "fields": [{"key": "x", "item_agg": "sum", "period_agg": "avg"}]}',
+    -- missing on a base field
+    '{"period": "week", "fields": [{"key": "x", "missing": "zero", "item_agg": "sum", "period_agg": "avg"}]}',
+    -- missing not "zero"
+    '{"period": "week", "fields": [{"key": "x", "item_agg": "sum", "period_agg": "avg"}, {"key": "k", "missing": "null", "period_agg": "avg", "weights": {"x": 1}}]}'
   ] loop
     begin
       update public.workflows set report_config = c::jsonb where id = v_wf;
       raise exception 'FAIL check: accepted %', c;
     exception when check_violation then v_rej := v_rej + 1; end;
   end loop;
-  if v_rej <> 37 then raise exception 'FAIL check count: % of 37 rejected', v_rej; end if;
+  if v_rej <> 39 then raise exception 'FAIL check count: % of 39 rejected', v_rej; end if;
 
   ---------------------------------------------------------------- 1b. CHECK constraint: now-valid / new-valid configs must be accepted
   foreach c in array array[
     -- negative weight (now valid)
     '{"period": "week", "fields": [{"key": "x", "item_agg": "sum", "period_agg": "avg"}, {"key": "k", "period_agg": "avg", "weights": {"x": -4}}]}',
     -- note + item_date_key + hidden + parse
-    '{"period": "week", "note": "hi", "item_date_key": "d", "fields": [{"key": "t", "hidden": true, "parse": "timestamp", "item_agg": "last", "period_agg": "last"}]}'
+    '{"period": "week", "note": "hi", "item_date_key": "d", "fields": [{"key": "t", "hidden": true, "parse": "timestamp", "item_agg": "last", "period_agg": "last"}]}',
+    -- missing: zero on a derived field
+    '{"period": "week", "fields": [{"key": "x", "item_agg": "sum", "period_agg": "sum"}, {"key": "y", "item_agg": "sum", "period_agg": "sum"}, {"key": "t", "missing": "zero", "period_agg": "sum", "weights": {"x": 1, "y": 1}}]}'
   ] loop
     begin
       update public.workflows set report_config = c::jsonb where id = v_wf;

@@ -34,6 +34,7 @@ public record FoodScanItem(string Food, double ProteinG, double CarbsG, double F
 public record FoodScanResult(IReadOnlyList<FoodScanItem> Items, string UncertaintyNote);
 // scan-odometer's result (2026-11-20) -- same null-on-422 contract as FoodScanResult.
 public record OdometerScanResult(double Reading, string Unit, string Note);
+public record ReceiptScanResult(string? Vendor, double? Amount, string? Currency, string? Date, string? Category, string Note);
 
 // Cloud project config (workflow-engine-test, pointed here 2026-10-31 replacing local dev).
 // PublishableKey is the new sb_publishable_... format (replaces the legacy JWT anon key) --
@@ -448,6 +449,34 @@ public class WorkflowApiClient
             json["note"]!.GetValue<string>());
     }
 
+    // 422 means scan-receipt's own validation judged nothing usable (no vendor, amount or date)
+    // readable from the photo -- same null-on-422 contract as the other scan functions. Each
+    // field is read null-tolerantly: scan-receipt nulls bad fields individually rather than
+    // rejecting the whole scan, so a legible total with an illegible date is still useful.
+    public async Task<ReceiptScanResult?> ScanReceiptAsync(string imageBase64, string mediaType, IReadOnlyList<string> categories)
+    {
+        var req = await NewRequestAsync(HttpMethod.Post, "/functions/v1/scan-receipt");
+        req.Content = JsonContent.Create(new JsonObject
+        {
+            ["image_base64"] = imageBase64,
+            ["media_type"] = mediaType,
+            ["categories"] = new JsonArray(categories.Select(c => (JsonNode?)c).ToArray()),
+        });
+        var res = await _http.SendAsync(req);
+        var text = await res.Content.ReadAsStringAsync();
+        if (res.StatusCode == System.Net.HttpStatusCode.UnprocessableEntity) return null;
+        if (!res.IsSuccessStatusCode)
+            throw new HttpRequestException($"scan-receipt failed ({(int)res.StatusCode}): {text}");
+        var json = JsonNode.Parse(text)!.AsObject();
+        return new ReceiptScanResult(
+            json["vendor"] is JsonValue vendor && vendor.TryGetValue<string>(out var vendorStr) ? vendorStr : null,
+            json["amount"] is JsonValue amount && amount.TryGetValue<double>(out var amountVal) ? amountVal : null,
+            json["currency"] is JsonValue currency && currency.TryGetValue<string>(out var currencyStr) ? currencyStr : null,
+            json["date"] is JsonValue date && date.TryGetValue<string>(out var dateStr) ? dateStr : null,
+            json["category"] is JsonValue category && category.TryGetValue<string>(out var categoryStr) ? categoryStr : null,
+            json["note"]!.GetValue<string>());
+    }
+
     // Same RPC the agent's add_note tool calls -- used directly by the chat box's "Save as
     // note" checkbox so logging a note is deterministic and doesn't require an AI round trip
     // at all (2026-11-08). stageId is the stage page the note was saved from, or null when saved
@@ -472,7 +501,7 @@ public class WorkflowApiClient
         string workflowId, JsonArray queue, JsonArray messages,
         string? selectedItemId = null, string? selectedItemLabel = null, string? selectedStageTitle = null,
         string? selectedStageId = null, string? selectedItemDisplayName = null, int? selectedStageMessageCount = null,
-        string? clientLocalDate = null)
+        string? clientLocalDate = null, JsonObject? selectedItemData = null)
     {
         var body = new JsonObject
         {
@@ -486,6 +515,7 @@ public class WorkflowApiClient
             ["selected_item_display_name"] = selectedItemDisplayName,
             ["selected_stage_message_count"] = selectedStageMessageCount,
             ["client_local_date"] = clientLocalDate,
+            ["selected_item_data"] = selectedItemData?.DeepClone(),
         };
         var req = await NewRequestAsync(HttpMethod.Post, "/functions/v1/agent-loop");
         req.Content = JsonContent.Create(body);
